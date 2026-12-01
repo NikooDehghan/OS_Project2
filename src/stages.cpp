@@ -375,13 +375,356 @@ int run_stage1(int path_read_fd, int to_stage2_fd) {
     return 0;
 }
 
-int run_stage2(int from_stage1_fd, int to_stage3_fd) {
-    (void)from_stage1_fd;
-    (void)to_stage3_fd;
 
-    // TODO: Min-Max normalization.
-    return 1;
+int run_stage2(int from_stage1_fd, int to_stage3_fd) {
+
+    constexpr std::size_t MAX_SAMPLES = 100000;
+    std::uint64_t processed_rows = 0;
+
+    while (true) {
+
+        // 1. Receive a message from Stage 1.
+        protocol::Message message;
+        std::string ipc_error;
+
+        protocol::ReceiveStatus status =
+            protocol::receive_message(
+                from_stage1_fd,
+                message,
+                &ipc_error
+            );
+
+        if (status == protocol::ReceiveStatus::CLEAN_EOF) {
+            send_error(
+                to_stage3_fd,
+                20,
+                "Unexpected EOF before Stage 1 END"
+            );
+
+            std::cerr << "Stage 2: Unexpected EOF\n";
+            return 1;
+        }
+
+        if (status == protocol::ReceiveStatus::ERROR) {
+            const std::string description =
+                "Failed to receive message: " + ipc_error;
+
+            std::cerr << "Stage 2: " << description << '\n';
+
+            send_error(to_stage3_fd, 21, description);
+            return 1;
+        }
+
+        // 2. Forward Stage 1 errors unchanged.
+        if (message.type == protocol::MessageType::ERROR) {
+
+            std::string error;
+
+            if (!protocol::send_message(
+                    to_stage3_fd,
+                    protocol::MessageType::ERROR,
+                    message.payload,
+                    &error)) {
+
+                std::cerr << "Stage 2: Failed to forward ERROR: "
+                          << error << '\n';
+            }
+
+            return 1;
+        }
+
+        // 3. Handle successful termination.
+        if (message.type == protocol::MessageType::END) {
+
+            std::size_t offset = 0;
+            std::uint64_t row_count = 0;
+
+        if (!protocol::read_u64(
+                message.payload,
+                offset,
+                row_count) ||
+            offset != message.payload.size() ||
+            row_count != processed_rows) {
+                send_error(
+                    to_stage3_fd,
+                    22,
+                    "Invalid END message from Stage 1"
+                );
+
+                std::cerr << "Stage 2: Invalid END message\n";
+                return 1;
+            }
+
+            std::string error;
+
+            if (!protocol::send_message(
+                    to_stage3_fd,
+                    protocol::MessageType::END,
+                    message.payload,
+                    &error)) {
+
+                std::cerr << "Stage 2: Failed to forward END: "
+                          << error << '\n';
+
+                return 1;
+            }
+
+            return 0;
+        }
+
+        // 4. Only ROW messages are accepted here.
+        if (message.type != protocol::MessageType::ROW) {
+
+            send_error(
+                to_stage3_fd,
+                23,
+                "Unexpected message type from Stage 1"
+            );
+
+            std::cerr << "Stage 2: Unexpected message type\n";
+            return 1;
+        }
+
+        // 5. Decode ROW header.
+        std::size_t offset = 0;
+
+        std::uint64_t sequence = 0;
+        std::uint64_t count = 0;
+
+        if (!protocol::read_u64(
+                message.payload, offset, sequence) ||
+            !protocol::read_u64(
+                message.payload, offset, count)) {
+
+            send_error(
+                to_stage3_fd,
+                24,
+                "Invalid ROW header"
+            );
+
+            std::cerr << "Stage 2: Invalid ROW header\n";
+            return 1;
+        }
+
+        if (count == 0 || count > MAX_SAMPLES) {
+
+            send_error(
+                to_stage3_fd,
+                25,
+                "Invalid ROW sample count"
+            );
+
+            std::cerr << "Stage 2: Invalid sample count\n";
+            return 1;
+        }
+
+        const std::size_t n =
+            static_cast<std::size_t>(count);
+
+        // 6. Validate the exact payload size.
+        const std::size_t expected_size =
+            16 + n * sizeof(double) + n;
+
+        if (message.payload.size() != expected_size) {
+
+            send_error(
+                to_stage3_fd,
+                26,
+                "Invalid ROW payload size"
+            );
+
+            std::cerr << "Stage 2: Invalid ROW payload size\n";
+            return 1;
+        }
+
+        // 7. Decode original values.
+        std::vector<double> values(n);
+
+        for (std::size_t i = 0; i < n; ++i) {
+
+            if (!protocol::read_double(
+                    message.payload,
+                    offset,
+                    values[i])) {
+
+                send_error(
+                    to_stage3_fd,
+                    27,
+                    "Invalid value in ROW payload"
+                );
+
+                std::cerr << "Stage 2: Cannot decode value\n";
+                return 1;
+            }
+
+            if (!std::isfinite(values[i])) {
+
+                send_error(
+                    to_stage3_fd,
+                    28,
+                    "Non-finite input value"
+                );
+
+                std::cerr << "Stage 2: Non-finite value\n";
+                return 1;
+            }
+        }
+
+        // 8. Extract and validate the original Outlier Mask.
+        std::vector<std::uint8_t> mask(
+            message.payload.begin() + offset,
+            message.payload.end()
+        );
+
+        for (std::uint8_t flag : mask) {
+
+            if (flag != 0 && flag != 1) {
+
+                send_error(
+                    to_stage3_fd,
+                    29,
+                    "Invalid Outlier Mask"
+                );
+
+                std::cerr << "Stage 2: Invalid mask value\n";
+                return 1;
+            }
+        }
+
+        // 9. Calculate Min and Max over ALL samples.
+        const auto min_max =
+            std::minmax_element(
+                values.begin(),
+                values.end()
+            );
+
+        const double a = *min_max.first;
+        const double b = *min_max.second;
+
+        // 10. Perform Min-Max normalization.
+        std::vector<double> normalized(n);
+
+        if (a == b) {
+
+            std::fill(
+                normalized.begin(),
+                normalized.end(),
+                0.0
+            );
+
+        } else {
+
+            const double range = b - a;
+
+            for (std::size_t i = 0; i < n; ++i) {
+
+                double y = (values[i] - a) / range;
+
+                if (!std::isfinite(y)) {
+
+                    send_error(
+                        to_stage3_fd,
+                        30,
+                        "Non-finite normalization result"
+                    );
+
+                    std::cerr
+                        << "Stage 2: Non-finite result\n";
+
+                    return 1;
+                }
+
+                // Clamp only tiny floating-point deviations.
+                if (y < 0.0) {
+
+                    if (y >= -1e-12) {
+                        y = 0.0;
+                    } else {
+
+                        send_error(
+                            to_stage3_fd,
+                            31,
+                            "Normalization result below zero"
+                        );
+
+                        std::cerr
+                            << "Stage 2: Result below zero\n";
+
+                        return 1;
+                    }
+                }
+
+                if (y > 1.0) {
+
+                    if (y <= 1.0 + 1e-12) {
+                        y = 1.0;
+                    } else {
+
+                        send_error(
+                            to_stage3_fd,
+                            32,
+                            "Normalization result above one"
+                        );
+
+                        std::cerr
+                            << "Stage 2: Result above one\n";
+
+                        return 1;
+                    }
+                }
+
+                normalized[i] = y;
+            }
+        }
+
+        // 11. Build the normalized ROW payload.
+        std::vector<std::uint8_t> output_payload;
+
+        protocol::append_u64(
+            output_payload,
+            sequence
+        );
+
+        protocol::append_u64(
+            output_payload,
+            count
+        );
+
+        for (double value : normalized) {
+            protocol::append_double(
+                output_payload,
+                value
+            );
+        }
+
+        // Preserve the original mask without modification.
+        output_payload.insert(
+            output_payload.end(),
+            mask.begin(),
+            mask.end()
+        );
+
+        // 12. Send normalized ROW to Stage 3.
+        std::string error;
+
+        if (!protocol::send_message(
+                to_stage3_fd,
+                protocol::MessageType::ROW,
+                output_payload,
+                &error)) {
+
+            std::cerr
+                << "Stage 2: Failed to send ROW: "
+                << error << '\n';
+
+            return 1;
+        }
+
+        // Count only successfully transmitted rows.
+        ++processed_rows;
+    }
 }
+
 
 int run_stage3(
     int from_stage2_fd,

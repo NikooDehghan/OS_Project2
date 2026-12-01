@@ -14,6 +14,9 @@
 #include <regex>
 #include <string>
 #include <vector>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -214,6 +217,259 @@ bool send_row(
     }
 
     return true;
+}
+
+bool replace_outliers(
+    const std::vector<double>& values,
+    const std::vector<std::uint8_t>& mask,
+    std::vector<double>& result
+) {
+    const std::size_t n = values.size();
+
+    if (mask.size() != n) {
+        return false;
+    }
+
+    // Validate original values and mask.
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(values[i])) {
+            return false;
+        }
+
+        if (mask[i] != 0 && mask[i] != 1) {
+            return false;
+        }
+    }
+
+    // n represents "no healthy neighbor".
+    const std::size_t NONE = n;
+
+    std::vector<std::size_t> left(n, NONE);
+    std::vector<std::size_t> right(n, NONE);
+
+    // Find nearest healthy sample on the left.
+    std::size_t last_good = NONE;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        if (mask[i] == 0) {
+            last_good = i;
+        }
+
+        left[i] = last_good;
+    }
+
+    // Find nearest healthy sample on the right.
+    std::size_t next_good = NONE;
+
+    for (std::size_t i = n; i-- > 0;) {
+        if (mask[i] == 0) {
+            next_good = i;
+        }
+
+        right[i] = next_good;
+    }
+
+    // Always start from the original values.
+    result = values;
+
+    for (std::size_t i = 0; i < n; ++i) {
+
+        if (mask[i] == 0) {
+            continue;
+        }
+
+        const bool has_left = left[i] != NONE;
+        const bool has_right = right[i] != NONE;
+
+        if (has_left && has_right) {
+
+            result[i] = (
+                values[left[i]] +
+                values[right[i]]
+            ) / 2.0;
+
+        } else if (has_left) {
+
+            result[i] = values[left[i]];
+
+        } else if (has_right) {
+
+            result[i] = values[right[i]];
+
+        } else {
+
+            result[i] = 0.0;
+        }
+    }
+
+    return true;
+}
+
+struct WorkerProcess {
+    pid_t pid = -1;
+    int result_fd = -1;
+    std::uint64_t chunk_id = 0;
+};
+
+bool spawn_worker(
+    const std::vector<double>& values,
+    const std::vector<std::uint8_t>& mask,
+    std::uint64_t chunk_id,
+    int from_stage2_fd,
+    int to_main_fd,
+    const std::vector<WorkerProcess>& existing_workers,
+    WorkerProcess& worker
+) {
+    if (values.empty() || values.size() != mask.size()) {
+        return false;
+    }
+
+    int pipe_fd[2];
+
+    if (::pipe(pipe_fd) == -1) {
+        return false;
+    }
+
+    pid_t pid = ::fork();
+
+    if (pid == -1) {
+        ::close(pipe_fd[0]);
+        ::close(pipe_fd[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        // Worker process.
+
+        ::close(pipe_fd[0]);
+
+        // Do not keep Stage 3 communication descriptors.
+        ::close(from_stage2_fd);
+        ::close(to_main_fd);
+        for (const WorkerProcess& existing : existing_workers) {
+            if (existing.result_fd >= 0) {
+                ::close(existing.result_fd);
+            }
+        }
+        std::vector<double> result;
+
+        bool success = replace_outliers(
+            values,
+            mask,
+            result
+        );
+
+        if (success) {
+            std::vector<std::uint8_t> payload;
+
+            protocol::append_u64(payload, chunk_id);
+            protocol::append_u64(
+                payload,
+                static_cast<std::uint64_t>(result.size())
+            );
+
+            for (double value : result) {
+                protocol::append_double(payload, value);
+            }
+
+            success = protocol::send_message(
+                pipe_fd[1],
+                protocol::MessageType::WORKER_RESULT,
+                payload
+            );
+        }
+
+        ::close(pipe_fd[1]);
+
+        ::_exit(success ? 0 : 1);
+    }
+
+    // Stage 3 process.
+
+    ::close(pipe_fd[1]);
+
+    worker.pid = pid;
+    worker.result_fd = pipe_fd[0];
+    worker.chunk_id = chunk_id;
+
+    return true;
+}
+
+bool collect_worker(
+    WorkerProcess& worker,
+    std::size_t expected_count,
+    std::vector<double>& result
+) {
+    protocol::Message message;
+    std::string error;
+
+    // Read the complete worker response before waitpid.
+    protocol::ReceiveStatus receive_status =
+        protocol::receive_message(
+            worker.result_fd,
+            message,
+            &error
+        );
+
+    ::close(worker.result_fd);
+    worker.result_fd = -1;
+
+    // Reap the worker.
+    int status = 0;
+    pid_t waited;
+
+    do {
+        waited = ::waitpid(worker.pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+
+    if (waited != worker.pid) {
+        return false;
+    }
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return false;
+    }
+
+    if (receive_status != protocol::ReceiveStatus::OK) {
+        return false;
+    }
+
+    if (message.type != protocol::MessageType::WORKER_RESULT) {
+        return false;
+    }
+
+    std::size_t offset = 0;
+    std::uint64_t chunk_id = 0;
+    std::uint64_t count = 0;
+
+    if (!protocol::read_u64(
+            message.payload, offset, chunk_id) ||
+        !protocol::read_u64(
+            message.payload, offset, count)) {
+        return false;
+    }
+
+    if (chunk_id != worker.chunk_id ||
+        count != expected_count) {
+        return false;
+    }
+
+    result.clear();
+    result.reserve(expected_count);
+
+    for (std::size_t i = 0; i < expected_count; ++i) {
+        double value;
+
+        if (!protocol::read_double(
+                message.payload, offset, value) ||
+            !std::isfinite(value)) {
+            return false;
+        }
+
+        result.push_back(value);
+    }
+
+    return offset == message.payload.size();
 }
 
 } // namespace
@@ -726,17 +982,300 @@ int run_stage2(int from_stage1_fd, int to_stage3_fd) {
 }
 
 
+
 int run_stage3(
     int from_stage2_fd,
     int to_main_fd,
     std::size_t window_size,
     unsigned worker_limit
 ) {
-    (void)from_stage2_fd;
-    (void)to_main_fd;
-    (void)window_size;
-    (void)worker_limit;
+    auto fail = [&](std::uint32_t code,
+                    const std::string& description) {
+        std::cerr << "Stage 3: " << description << '\n';
+        send_error(to_main_fd, code, description);
+        return 1;
+    };
 
-    // TODO: Windowing and worker management.
-    return 1;
+    if (window_size < 2 || window_size > 44100 ||
+        worker_limit < 1 || worker_limit > 4) {
+        return fail(40, "Invalid Stage 3 configuration");
+    }
+
+    std::uint64_t processed_rows = 0;
+
+    while (true) {
+        protocol::Message message;
+        std::string ipc_error;
+
+        protocol::ReceiveStatus receive_status =
+            protocol::receive_message(
+                from_stage2_fd,
+                message,
+                &ipc_error
+            );
+
+        if (receive_status == protocol::ReceiveStatus::CLEAN_EOF) {
+            return fail(41, "Unexpected EOF from Stage 2");
+        }
+
+        if (receive_status == protocol::ReceiveStatus::ERROR) {
+            return fail(
+                42,
+                "IPC error from Stage 2: " + ipc_error
+            );
+        }
+
+        // Forward Stage 2 errors to Main.
+        if (message.type == protocol::MessageType::ERROR) {
+            if (!protocol::send_message(
+                    to_main_fd,
+                    protocol::MessageType::ERROR,
+                    message.payload,
+                    &ipc_error)) {
+                std::cerr << "Stage 3: Cannot forward ERROR: "
+                          << ipc_error << '\n';
+            }
+
+            return 1;
+        }
+
+        // Handle successful termination.
+        if (message.type == protocol::MessageType::END) {
+            std::size_t offset = 0;
+            std::uint64_t reported_rows = 0;
+
+            if (!protocol::read_u64(
+                    message.payload,
+                    offset,
+                    reported_rows) ||
+                offset != message.payload.size() ||
+                reported_rows != processed_rows) {
+                return fail(43, "Invalid END message from Stage 2");
+            }
+
+            if (!protocol::send_message(
+                    to_main_fd,
+                    protocol::MessageType::END,
+                    message.payload,
+                    &ipc_error)) {
+                std::cerr << "Stage 3: Cannot send END: "
+                          << ipc_error << '\n';
+                return 1;
+            }
+
+            return 0;
+        }
+
+        if (message.type != protocol::MessageType::ROW) {
+            return fail(44, "Unexpected message type from Stage 2");
+        }
+
+        // Parse the ROW header.
+        std::size_t offset = 0;
+        std::uint64_t sequence = 0;
+        std::uint64_t count64 = 0;
+
+        if (!protocol::read_u64(
+                message.payload, offset, sequence) ||
+            !protocol::read_u64(
+                message.payload, offset, count64)) {
+            return fail(45, "Malformed ROW header");
+        }
+
+        if (sequence != processed_rows ||
+            count64 == 0 ||
+            count64 > MAX_SAMPLES) {
+            return fail(46, "Invalid ROW sequence or sample count");
+        }
+
+        const std::size_t count =
+            static_cast<std::size_t>(count64);
+
+        // Read normalized values.
+        std::vector<double> values(count);
+
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!protocol::read_double(
+                    message.payload,
+                    offset,
+                    values[i]) ||
+                !std::isfinite(values[i])) {
+                return fail(47, "Invalid normalized sample");
+            }
+
+            if (values[i] < 0.0 || values[i] > 1.0) {
+                return fail(48, "Normalized sample outside [0,1]");
+            }
+        }
+
+        // Read the original outlier mask.
+        std::vector<std::uint8_t> mask(count);
+
+        if (message.payload.size() - offset != count) {
+            return fail(49, "Invalid ROW mask size");
+        }
+
+        for (std::size_t i = 0; i < count; ++i) {
+            mask[i] = message.payload[offset++];
+
+            if (mask[i] != 0 && mask[i] != 1) {
+                return fail(50, "Invalid ROW mask value");
+            }
+        }
+
+        // Number of complete windows.
+        const std::size_t chunk_count =
+            count / window_size;
+
+        std::vector<std::vector<double>> chunk_results(
+            chunk_count
+        );
+
+        bool row_success = true;
+
+        // Process windows in batches.
+        for (std::size_t batch_start = 0;
+             batch_start < chunk_count;
+             batch_start += worker_limit) {
+
+            const std::size_t batch_count =
+                std::min<std::size_t>(
+                    worker_limit,
+                    chunk_count - batch_start
+                );
+
+            std::vector<WorkerProcess> workers;
+            workers.reserve(batch_count);
+
+            bool spawn_success = true;
+
+            // Create one worker for every complete window.
+            for (std::size_t j = 0; j < batch_count; ++j) {
+                const std::size_t chunk_id = batch_start + j;
+                const std::size_t start = chunk_id * window_size;
+                const std::size_t end = start + window_size;
+
+                std::vector<double> chunk_values(
+                    values.begin() + start,
+                    values.begin() + end
+                );
+
+                std::vector<std::uint8_t> chunk_mask(
+                    mask.begin() + start,
+                    mask.begin() + end
+                );
+
+                WorkerProcess worker;
+
+                if (!spawn_worker(
+                        chunk_values,
+                        chunk_mask,
+                        chunk_id,
+                        from_stage2_fd,
+                        to_main_fd,
+                        workers,
+                        worker)){
+
+                    std::cerr
+                        << "Stage 3: Failed to spawn Worker "
+                        << chunk_id << '\n';
+
+                    spawn_success = false;
+                    break;
+                }
+
+                workers.push_back(worker);
+            }
+
+            // Collect every successfully spawned worker.
+            // Do not leave children unreaped after an error.
+            for (WorkerProcess& worker : workers) {
+                std::vector<double> result;
+
+                if (!collect_worker(
+                        worker,
+                        window_size,
+                        result)) {
+
+                    std::cerr
+                        << "Stage 3: Worker failed, chunk "
+                        << worker.chunk_id << '\n';
+
+                    row_success = false;
+                    continue;
+                }
+
+                chunk_results[
+                    static_cast<std::size_t>(worker.chunk_id)
+                ] = std::move(result);
+            }
+
+            if (!spawn_success) {
+                row_success = false;
+                break;
+            }
+
+            if (!row_success) {
+                break;
+            }
+        }
+
+        if (!row_success) {
+            return fail(51, "Worker processing failed");
+        }
+
+        // Build ROW_RESULT in chunk_id order.
+        std::vector<std::uint8_t> output_payload;
+
+        protocol::append_u64(output_payload, sequence);
+
+        protocol::append_u64(
+            output_payload,
+            static_cast<std::uint64_t>(chunk_count)
+        );
+
+        for (std::size_t chunk_id = 0;
+             chunk_id < chunk_count;
+             ++chunk_id) {
+
+            const std::vector<double>& result =
+                chunk_results[chunk_id];
+
+            if (result.size() != window_size) {
+                return fail(52, "Missing or incomplete chunk result");
+            }
+
+            protocol::append_u64(
+                output_payload,
+                static_cast<std::uint64_t>(chunk_id)
+            );
+
+            protocol::append_u64(
+                output_payload,
+                static_cast<std::uint64_t>(result.size())
+            );
+
+            for (double value : result) {
+                protocol::append_double(output_payload, value);
+            }
+        }
+
+        if (!protocol::send_message(
+                to_main_fd,
+                protocol::MessageType::ROW_RESULT,
+                output_payload,
+                &ipc_error)) {
+
+            std::cerr << "Stage 3: Failed to send ROW_RESULT: "
+                      << ipc_error << '\n';
+            return 1;
+        }
+
+        if (processed_rows ==
+            std::numeric_limits<std::uint64_t>::max()) {
+            return fail(53, "Too many processed rows");
+        }
+
+        ++processed_rows;
+    }
 }

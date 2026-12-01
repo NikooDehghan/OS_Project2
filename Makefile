@@ -4,6 +4,14 @@ TARGET := os_project2
 SOURCES := $(wildcard src/*.cpp)
 OBJECTS := $(patsubst src/%.cpp,build/%.o,$(SOURCES))
 
+TEST_DIR := build/tests
+
+TEST_BINS := \
+	$(TEST_DIR)/stage1_test \
+	$(TEST_DIR)/stage2_test \
+	$(TEST_DIR)/stage2_error_test \
+	$(TEST_DIR)/stage3_replace_test
+
 .PHONY: all test clean
 
 all: $(TARGET)
@@ -17,12 +25,35 @@ build/%.o: src/%.cpp | build
 build:
 	mkdir -p build
 
-test: all
-	@echo "TODO: add automated tests to this target" >&2
-	@exit 1
+$(TEST_DIR):
+	mkdir -p $(TEST_DIR)
+
+$(TEST_DIR)/stage1_test: tests/stage1_test.cpp src/stages.cpp src/protocol.cpp | $(TEST_DIR)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(TEST_DIR)/stage2_test: tests/stage2_test.cpp src/stages.cpp src/protocol.cpp | $(TEST_DIR)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(TEST_DIR)/stage2_error_test: tests/stage2_error_test.cpp src/stages.cpp src/protocol.cpp | $(TEST_DIR)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(TEST_DIR)/stage3_replace_test: tests/stage3_replace_test.cpp src/protocol.cpp | $(TEST_DIR)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+test: all $(TEST_BINS)
+	@echo ""
+	@echo "========== RUNNING PROJECT TESTS =========="
+	@set -e; \
+	for test in $(TEST_BINS); do \
+		echo ""; \
+		echo "Running $$test"; \
+		./$$test; \
+	done
+	@echo ""
+	@echo "========== ALL TESTS PASSED =========="
 
 clean:
 	rm -rf build $(TARGET)
 
-# Automatically rebuild files when their included headers change.
+
 -include $(OBJECTS:.o=.d)

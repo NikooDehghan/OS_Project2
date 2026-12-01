@@ -10,7 +10,8 @@ TEST_BINS := \
 	$(TEST_DIR)/stage1_test \
 	$(TEST_DIR)/stage2_test \
 	$(TEST_DIR)/stage2_error_test \
-	$(TEST_DIR)/stage3_replace_test
+	$(TEST_DIR)/stage3_replace_test \
+	$(TEST_DIR)/final_edge_cases_test
 
 .PHONY: all test clean
 
@@ -40,6 +41,9 @@ $(TEST_DIR)/stage2_error_test: tests/stage2_error_test.cpp src/stages.cpp src/pr
 $(TEST_DIR)/stage3_replace_test: tests/stage3_replace_test.cpp src/protocol.cpp | $(TEST_DIR)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+$(TEST_DIR)/final_edge_cases_test: tests/final_edge_cases_test.cpp src/stages.cpp src/protocol.cpp | $(TEST_DIR)
+	$(CXX) $(CXXFLAGS) tests/final_edge_cases_test.cpp src/protocol.cpp -o $@
+
 test: all $(TEST_BINS)
 	@echo ""
 	@echo "========== RUNNING PROJECT TESTS =========="
@@ -47,15 +51,18 @@ test: all $(TEST_BINS)
 	for test in $(TEST_BINS); do \
 		echo ""; \
 		echo "Running $$test"; \
-		./$$test; \
+		timeout 60 ./$$test; \
 	done
 	@echo ""
-	@echo "Running End-to-End test"
-	python3 tests/e2e/test_pipeline.py ./$(TARGET)
+	@echo "Running existing End-to-End test"
+	timeout 90 python3 tests/e2e/test_pipeline.py ./$(TARGET)
+	@echo ""
+	@echo "Running all 8 expanded test groups"
+	timeout 300 python3 tests/expanded/run_all.py ./$(TARGET)
 	@echo ""
 	@echo "========== ALL TESTS PASSED =========="
+
 clean:
 	rm -rf build $(TARGET)
-
 
 -include $(OBJECTS:.o=.d)

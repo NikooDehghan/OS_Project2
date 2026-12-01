@@ -50,8 +50,10 @@ test: all $(TEST_BINS)
 		./$$test; \
 	done
 	@echo ""
+	@echo "Running End-to-End test"
+	python3 tests/e2e/test_pipeline.py ./$(TARGET)
+	@echo ""
 	@echo "========== ALL TESTS PASSED =========="
-
 clean:
 	rm -rf build $(TARGET)
 

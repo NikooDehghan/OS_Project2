@@ -393,32 +393,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Create a temporary output file in the current directory.
-    char temp_path[] = "output.txt.tmp.XXXXXX";
 
-    int temp_fd = ::mkstemp(temp_path);
-
-    if (temp_fd == -1) {
-        std::perror("mkstemp");
-        return 1;
-    }
-
-    FILE* output = ::fdopen(temp_fd, "w");
-
-    if (output == nullptr) {
-        std::perror("fdopen");
-        ::close(temp_fd);
-        ::unlink(temp_path);
-        return 1;
-    }
 
     Pipes pipes;
 
     if (!create_pipes(pipes)) {
         std::perror("pipe");
         close_all(pipes);
-        std::fclose(output);
-        ::unlink(temp_path);
         return 1;
     }
 
@@ -429,8 +410,6 @@ int main(int argc, char* argv[]) {
     if (s1 == -1) {
         std::perror("fork Stage 1");
         close_all(pipes);
-        std::fclose(output);
-        ::unlink(temp_path);
         return 1;
     }
 
@@ -442,8 +421,6 @@ int main(int argc, char* argv[]) {
         std::perror("fork Stage 2");
         close_all(pipes);
         terminate_children(children);
-        std::fclose(output);
-        ::unlink(temp_path);
         return 1;
     }
 
@@ -459,8 +436,6 @@ int main(int argc, char* argv[]) {
         std::perror("fork Stage 3");
         close_all(pipes);
         terminate_children(children);
-        std::fclose(output);
-        ::unlink(temp_path);
         return 1;
     }
 
@@ -477,6 +452,35 @@ int main(int argc, char* argv[]) {
 
     close_fd(pipes.p4[1]);
 
+    // Create the temporary output file after all forks.
+    char temp_path[] = "output.txt.tmp.XXXXXX";
+
+    int temp_fd = ::mkstemp(temp_path);
+
+    if (temp_fd == -1) {
+        std::perror("mkstemp");
+
+        close_fd(pipes.p1[1]);
+        close_fd(pipes.p4[0]);
+
+        terminate_children(children);
+        return 1;
+    }
+
+    FILE* output = ::fdopen(temp_fd, "w");
+
+    if (output == nullptr) {
+        std::perror("fdopen");
+
+        ::close(temp_fd);
+        ::unlink(temp_path);
+
+        close_fd(pipes.p1[1]);
+        close_fd(pipes.p4[0]);
+
+        terminate_children(children);
+        return 1;
+    }
     bool success = true;
     bool received_end = false;
     std::uint64_t expected_sequence = 0;
